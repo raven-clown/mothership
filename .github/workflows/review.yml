@@ -105,7 +105,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(gh pr view "$PR" --json isCrossRepository --jq .isCrossRepository)" = false
-          echo "branch=$(gh pr view "$PR" --json headRefName --jq .headRefName)" >> "$GITHUB_OUTPUT"
+          branch="$(gh pr view "$PR" --json headRefName --jq .headRefName)"
+          [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]]
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -125,7 +127,7 @@ jobs:
           claude_args: |
             --max-turns 60
             --allowedTools "Edit,Write,Read,Glob,Grep,Bash(go build:*),Bash(go vet:*),Bash(go test:*),Bash(go mod tidy),Bash(gofmt:*),Bash(git status),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git fetch origin:*),Bash(git merge origin/:*),Bash(git push origin HEAD:${{ steps.pr.outputs.branch }})"
-            --disallowedTools "WebFetch,WebSearch,Bash(git -c:*),Bash(git config:*),Bash(git push --force:*),Bash(git push -f:*)"
+            --disallowedTools "WebFetch,WebSearch,Edit(./.git/**),Bash(git -c:*),Bash(git config:*),Bash(git push --force:*),Bash(git push -f:*)"
             --append-system-prompt "You work on the branch of this pull request.
             '@claude fix' means: fix what the latest review comments on this pull request found, or only what the comment names after the command. Add a failing test first for a bug.
             '@claude update' means: merge the base branch into this branch, resolve conflicts keeping both sides' intent, and change nothing else.
