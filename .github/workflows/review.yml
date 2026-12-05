@@ -84,48 +84,151 @@ jobs:
       github.event.comment.author_association == 'OWNER' &&
       github.event.issue.author_association == 'OWNER'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    # Pushes use the Claude App token, so the workflow token only reads and comments.
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       id-token: write
     env:
       PR: ${{ github.event.issue.number }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: refuse pull requests from forks
+      - name: check the pull request
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMENT: ${{ github.event.comment.body }}
         run: |
           test "$(gh pr view "$PR" --json isCrossRepository --jq .isCrossRepository)" = false
           branch="$(gh pr view "$PR" --json headRefName --jq .headRefName)"
-          [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]]
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          base="$(gh pr view "$PR" --json baseRefName --jq .baseRefName)"
+          [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ && "$base" =~ ^[A-Za-z0-9._/-]+$ ]]
+          first="$(head -n1 <<<"$COMMENT")"
+          if [[ "$first" == "@claude update"* ]]; then mode=update; else mode=fix; fi
+          WORK="$RUNNER_TEMP/change"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          mkdir -p "$WORK"
+          { printf '%s\n' "${first#"@claude $mode"}"; tail -n +2 <<<"$COMMENT"; } > "$WORK/instruction.txt"
+          { echo "branch=$branch"; echo "base=$base"; echo "mode=$mode"; } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ steps.pr.outputs.branch }}
           fetch-depth: 0
           persist-credentials: false
+      # No cache: code under test could otherwise poison a cache saved under main's key.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: hashFiles('go.mod') != ''
         with:
           go-version-file: go.mod
-      - uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1.0.295
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          anthropic_federation_rule_id: fdrl_013jBNF1qNQFms9sysRQ3y7G
-          anthropic_organization_id: 1c2d1460-8eb2-4ecf-a317-42ecbaf98f56
-          anthropic_service_account_id: svac_01LBGV4UJMVBwEk6NBYmuRPe
-          anthropic_workspace_id: wrkspc_018AMmfDBdL6pTfhWSPGWPwt
-          trigger_phrase: "@claude"
-          include_comments_by_actor: "raven-clown,claude[bot]"
-          claude_args: |
-            --max-turns 60
-            --allowedTools "Edit,Write,Read,Glob,Grep,Bash(go build:*),Bash(go vet:*),Bash(go test:*),Bash(go mod tidy),Bash(gofmt:*),Bash(git status),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git fetch origin:*),Bash(git merge origin/:*),Bash(git push origin HEAD:${{ steps.pr.outputs.branch }})"
-            --disallowedTools "WebFetch,WebSearch,Edit(./.git/**),Bash(git -c:*),Bash(git config:*),Bash(git push --force:*),Bash(git push -f:*)"
-            --append-system-prompt "You work on the branch of this pull request.
-            '@claude fix' means: fix what the latest review comments on this pull request found, or only what the comment names after the command. Add a failing test first for a bug.
-            '@claude update' means: merge the base branch into this branch, resolve conflicts keeping both sides' intent, and change nothing else.
-            Before pushing, run go build ./..., go vet ./... and go test -race ./... when a go.mod exists, and fix what fails.
-            Do not change files under .github/workflows.
-            Follow AGENTS.md and CONTRIBUTING.md. Use Conventional Commits messages. Never mention AI, assistants or code generation anywhere, never add Co-Authored-By or similar trailers, and never use em-dashes.
-            Reply with a short list of what you changed and the test results."
+          python-version: "3.13"
+      - name: install the api client
+        run: |
+          pip install --quiet anthropic==2.17.0
+          curl -sSfL https://raw.githubusercontent.com/raven-clown/mothership/main/.github/scripts/change.py -o "$WORK/change.py"
+      - name: gather the review and the diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr diff "$PR" > "$WORK/pr.diff"
+          gh pr view "$PR" --json title,body > "$WORK/pr.json"
+          gh api --paginate "repos/$GH_REPO/pulls/$PR/comments" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" or .user.login == "raven-clown") | {path, line, body}]' > "$WORK/inline.json"
+          gh api --paginate "repos/$GH_REPO/issues/$PR/comments" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" or .user.login == "raven-clown") | {user: .user.login, body}] | .[-10:]' > "$WORK/comments.json"
+      - name: identify commits
+        run: |
+          git config user.name "claude[bot]"
+          git config user.email "209825114+claude[bot]@users.noreply.github.com"
+      - name: merge the base branch
+        id: merge
+        if: steps.pr.outputs.mode == 'update'
+        env:
+          BASE: ${{ steps.pr.outputs.base }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+        run: |
+          git fetch --quiet origin "$BASE"
+          git merge --no-ff --no-commit "origin/$BASE" || true
+          git diff --name-only --diff-filter=U > "$WORK/conflicts.txt"
+          if [ -s "$WORK/conflicts.txt" ]; then echo "conflicts=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          jq -n --arg m "chore: merge $BASE into $BRANCH" '{commit_message: $m, summary: "Merged without conflicts."}' > "$WORK/result.json"
+      # Go runs as its own user: it can change the work tree, but not read this job's
+      # tokens or leave anything running for the push. The git directory moves where
+      # that user cannot write, so a .git it plants in the work tree is never used.
+      - name: make a user for the go commands
+        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true'
+        run: |
+          mv .git "$RUNNER_TEMP/repo.git"
+          { echo "GIT_DIR=$RUNNER_TEMP/repo.git"; echo "GIT_WORK_TREE=$GITHUB_WORKSPACE"; } >> "$GITHUB_ENV"
+          sudo useradd --create-home --shell /usr/sbin/nologin gorun
+          d="$GITHUB_WORKSPACE"
+          while [ "$d" != /home ] && [ "$d" != / ]; do sudo setfacl -m u:gorun:x "$d"; d="$(dirname "$d")"; done
+          setfacl -R -m "u:gorun:rwX,d:u:gorun:rwX,d:u:$(id -un):rwX" .
+      - name: change
+        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true'
+        env:
+          MODE: ${{ steps.pr.outputs.mode }}
+          SANDBOX_USER: gorun
+          ANTHROPIC_FEDERATION_RULE_ID: fdrl_013jBNF1qNQFms9sysRQ3y7G
+          ANTHROPIC_ORGANIZATION_ID: 1c2d1460-8eb2-4ecf-a317-42ecbaf98f56
+          ANTHROPIC_SERVICE_ACCOUNT_ID: svac_01LBGV4UJMVBwEk6NBYmuRPe
+          ANTHROPIC_WORKSPACE_ID: wrkspc_018AMmfDBdL6pTfhWSPGWPwt
+          ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-oidc
+        run: |
+          (umask 077; curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE")
+          INSTRUCTION="$(cat "$WORK/instruction.txt")" python "$WORK/change.py"
+      - name: commit
+        id: commit
+        run: |
+          if id gorun >/dev/null 2>&1; then
+            for _ in 1 2 3 4 5; do
+              sudo -n -u gorun /usr/bin/kill -KILL -- -1 2>/dev/null || true
+              pgrep -u gorun >/dev/null || break
+              sleep 1
+            done
+            if pgrep -u gorun >/dev/null; then echo "the go user still has processes running" >&2; exit 1; fi
+          fi
+          jq -r .commit_message "$WORK/result.json" > "$WORK/message.txt"
+          if [ ! -s "$WORK/message.txt" ] || [ "$(cat "$WORK/message.txt")" = "" ]; then echo "pushed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git add -A
+          if git diff --cached --name-only | grep -q '^\.github/workflows/'; then echo "workflow files changed" >&2; exit 1; fi
+          if git diff --cached | grep -qE '^\+(<<<<<<<|>>>>>>>) '; then echo "conflict markers left" >&2; exit 1; fi
+          if git diff --cached --quiet && ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then echo "pushed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git commit --quiet -F "$WORK/message.txt"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      # An App token push starts CI on the new commit, which a workflow token push would not.
+      - name: push
+        if: steps.commit.outputs.pushed == 'true'
+        env:
+          BRANCH: ${{ steps.pr.outputs.branch }}
+        run: |
+          oidc="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=claude-code-github-action" | jq -r .value)"
+          echo "::add-mask::$oidc"
+          resp="$(curl -sS -X POST -H "Authorization: Bearer $oidc" https://api.anthropic.com/api/github/github-app-token-exchange)"
+          token="$(jq -r '.token // .app_token // empty' <<<"$resp")"
+          if [ -z "$token" ]; then echo "app token exchange failed: $(jq -c '.error.message // .message // "unknown"' <<<"$resp")" >&2; exit 1; fi
+          echo "::add-mask::$token"
+          git push --quiet "https://x-access-token:${token}@github.com/${GH_REPO}.git" "HEAD:refs/heads/${BRANCH}"
+          curl -sS -o /dev/null -X DELETE -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" https://api.github.com/installation/token || true
+      - name: report
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSHED: ${{ steps.commit.outputs.pushed }}
+          SHA: ${{ steps.commit.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            if [ "$JOB_STATUS" != "success" ]; then echo "The change run failed, nothing was pushed: $RUN_URL"
+            elif [ "$PUSHED" = "true" ]; then echo "Pushed $SHA."
+            else echo "No commit was made."; fi
+            if [ -s "$WORK/result.json" ]; then echo; jq -r .summary "$WORK/result.json" | sed -E 's/@([A-Za-z0-9-])/@\xe2\x80\x8b\1/g'; fi
+          } > "$WORK/report.md"
+          gh pr comment "$PR" --body-file "$WORK/report.md"
