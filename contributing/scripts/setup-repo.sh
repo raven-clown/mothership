@@ -2,9 +2,15 @@
 # Usage: setup-repo.sh owner/name [ruleset.json]
 # Applies the shared merge rules, labels and security settings to a repository.
 set -eu
+[ $# -ge 1 ] || { echo "usage: setup-repo.sh owner/name [ruleset.json]" >&2; exit 2; }
 repo="$1"
 ruleset="${2:-ruleset.json}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
+# A relative ruleset path is read from the kit directory, an absolute one as given.
+case "$ruleset" in
+  /*) ;;
+  *) ruleset="$here/$ruleset" ;;
+esac
 
 gh api -X PATCH "repos/$repo" \
   -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false \
@@ -35,9 +41,9 @@ LABELS
 
 existing="$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "main") | .id')"
 if [ -n "$existing" ]; then
-  gh api -X PUT "repos/$repo/rulesets/$existing" --input "$here/$ruleset" >/dev/null
+  gh api -X PUT "repos/$repo/rulesets/$existing" --input "$ruleset" >/dev/null
 else
-  gh api -X POST "repos/$repo/rulesets" --input "$here/$ruleset" >/dev/null
+  gh api -X POST "repos/$repo/rulesets" --input "$ruleset" >/dev/null
 fi
 
 echo "configured $repo"
