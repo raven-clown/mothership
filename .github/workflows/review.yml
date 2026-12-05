@@ -156,15 +156,17 @@ jobs:
           if [ -s "$WORK/conflicts.txt" ]; then echo "conflicts=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           jq -n --arg m "chore: merge $BASE into $BRANCH" '{commit_message: $m, summary: "Merged without conflicts."}' > "$WORK/result.json"
       # Go runs as its own user: it can change the work tree, but not read this job's
-      # tokens, write .git, or leave anything running for the push.
+      # tokens or leave anything running for the push. The git directory moves where
+      # that user cannot write, so a .git it plants in the work tree is never used.
       - name: make a user for the go commands
         if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true'
         run: |
+          mv .git "$RUNNER_TEMP/repo.git"
+          { echo "GIT_DIR=$RUNNER_TEMP/repo.git"; echo "GIT_WORK_TREE=$GITHUB_WORKSPACE"; } >> "$GITHUB_ENV"
           sudo useradd --create-home --shell /usr/sbin/nologin gorun
           d="$GITHUB_WORKSPACE"
           while [ "$d" != /home ] && [ "$d" != / ]; do sudo setfacl -m u:gorun:x "$d"; d="$(dirname "$d")"; done
           setfacl -R -m "u:gorun:rwX,d:u:gorun:rwX,d:u:$(id -un):rwX" .
-          setfacl -R -b .git
       - name: change
         if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true'
         env:
@@ -182,7 +184,14 @@ jobs:
       - name: commit
         id: commit
         run: |
-          if id gorun >/dev/null 2>&1; then sudo pkill -KILL -u gorun || true; fi
+          if id gorun >/dev/null 2>&1; then
+            for _ in 1 2 3 4 5; do
+              sudo -n -u gorun /usr/bin/kill -KILL -- -1 2>/dev/null || true
+              pgrep -u gorun >/dev/null || break
+              sleep 1
+            done
+            if pgrep -u gorun >/dev/null; then echo "the go user still has processes running" >&2; exit 1; fi
+          fi
           jq -r .commit_message "$WORK/result.json" > "$WORK/message.txt"
           if [ ! -s "$WORK/message.txt" ] || [ "$(cat "$WORK/message.txt")" = "" ]; then echo "pushed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           git add -A

@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import anthropic
@@ -202,9 +203,19 @@ def run(command: str, packages: str = "./...", run_filter: str = "") -> str:
     except subprocess.TimeoutExpired:
         return "error: the command took longer than 15 minutes"
     finally:
-        # Nothing the code under test started may outlive the command.
-        subprocess.run(["sudo", "-n", "pkill", "-KILL", "-u", SANDBOX], capture_output=True)
+        stop_sandbox()
     return clip(f"exit code {done.returncode}\n{done.stdout}{done.stderr}")
+
+
+def stop_sandbox() -> None:
+    # Nothing the code under test started may outlive the command. kill -1 as that user
+    # reaches all of its processes in one call, so a forking process cannot outrun it.
+    for _ in range(5):
+        subprocess.run(["sudo", "-n", "-u", SANDBOX, "/usr/bin/kill", "-KILL", "--", "-1"], capture_output=True)
+        if subprocess.run(["pgrep", "-u", SANDBOX], capture_output=True).returncode != 0:
+            return
+        time.sleep(1)
+    raise SystemExit(f"processes of {SANDBOX} are still running")
 
 
 @beta_tool
