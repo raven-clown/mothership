@@ -59,6 +59,12 @@ jobs:
             and behavior changes without tests. Skip style nits a linter would catch.
             Put each finding on its line with the inline comment tool, saying what breaks and when.
             Then write a short summary to _review/summary.md. If nothing is wrong, say so in one line.
+
+            If you saw real problems in code this pull request does not touch, add a section
+            "Issue drafts" to the summary with at most three, each in its own <details> block:
+            a title, the files to change, what to change, and the tests to add, written so a
+            first-time contributor can pick it up. Only problems you checked in the code, no ideas
+            or wishes, and nothing this pull request should fix itself.
           claude_args: |
             --permission-mode default
             --max-turns 40
