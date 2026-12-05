@@ -66,6 +66,9 @@ jobs:
             a title, the files to change, what to change, and the tests to add, written so a
             first-time contributor can pick it up. Only problems you checked in the code, no ideas
             or wishes, and nothing this pull request should fix itself.
+            This comment is public: never describe a security problem in code that is already
+            merged. If you found one, write only "Possible security problem outside this change,
+            details withheld." with no file, line or hint.
           claude_args: |
             --permission-mode default
             --max-turns 40
