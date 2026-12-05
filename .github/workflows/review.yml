@@ -33,6 +33,27 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      # Prints only the API's error, so a failed run says why without the action's hidden output.
+      - name: check the model api
+        continue-on-error: true
+        run: |
+          jwt="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value)"
+          echo "::add-mask::$jwt"
+          resp="$(jq -n --arg a "$jwt" '{
+            grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: $a,
+            federation_rule_id: "fdrl_013jBNF1qNQFms9sysRQ3y7G",
+            organization_id: "1c2d1460-8eb2-4ecf-a317-42ecbaf98f56",
+            service_account_id: "svac_01LBGV4UJMVBwEk6NBYmuRPe",
+            workspace_id: "wrkspc_018AMmfDBdL6pTfhWSPGWPwt"}' |
+            curl -sS https://api.anthropic.com/v1/oauth/token -H "content-type: application/json" --data @-)"
+          tok="$(jq -r '.access_token // empty' <<<"$resp")"
+          if [ -z "$tok" ]; then echo "token exchange failed: $(jq -c '.error // .' <<<"$resp")"; exit 1; fi
+          echo "::add-mask::$tok"
+          echo "token exchange ok"
+          curl -sS https://api.anthropic.com/v1/messages \
+            -H "authorization: Bearer $tok" -H "anthropic-version: 2026-10-21" -H "content-type: application/json" \
+            --data '{"model": "claude-opus-5-5", "max_tokens": 16, "messages": [{"role": "user", "content": "ok"}]}' |
+            jq -e -c 'if .type == "error" then ("messages api failed: " + (.error | tojson)) | halt_error else "messages api ok" end'
       # The diff is fetched here so the reviewer needs no shell and no token.
       - name: fetch the pull request
         env:
