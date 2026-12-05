@@ -2,13 +2,15 @@
 
 Runs a Messages API tool loop in the pull request's checkout. The tools only reach files
 inside the checkout, never write under .git or .github/workflows, and run a fixed set of
-go commands with the CI tokens removed from their environment. Later workflow steps
-commit and push; this script only writes the commit message and a summary to $WORK.
+go commands as $SANDBOX_USER with an empty environment, so the code under test cannot
+read the job's tokens or touch files the later steps run. Later workflow steps commit and
+push; this script only writes the commit message and a summary to $WORK.
 """
 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -23,7 +25,7 @@ MAX_OUT = 12_000
 MAX_CTX = 300_000
 PKGS = re.compile(r"^[A-Za-z0-9_./-]+( [A-Za-z0-9_./-]+)*$")
 RUN_FILTER = re.compile(r"^[A-Za-z0-9_|^$.*()/-]+$")
-SCRUBBED = ("ACTIONS_", "ANTHROPIC_", "GITHUB_TOKEN", "GH_TOKEN", "INPUT_")
+SANDBOX = os.environ["SANDBOX_USER"]
 
 result: dict = {}
 
@@ -42,6 +44,18 @@ def inside(path: str, writing: bool = False) -> Path:
 
 def clip(text: str) -> str:
     return text if len(text) <= MAX_OUT else "[earlier output cut]\n" + text[-MAX_OUT:]
+
+
+def matches(pattern: str):
+    if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+        raise ValueError("the pattern must stay inside the repository")
+    for p in sorted(ROOT.glob(pattern)):
+        try:
+            p = inside(p.relative_to(ROOT).as_posix())
+        except ValueError:
+            continue
+        if p.is_file():
+            yield p, p.relative_to(ROOT).as_posix()
 
 
 @beta_tool
@@ -72,13 +86,14 @@ def list_files(pattern: str = "**/*") -> str:
         pattern: Glob pattern relative to the repository root.
     """
     out = []
-    for p in sorted(ROOT.glob(pattern)):
-        rel = p.relative_to(ROOT).as_posix()
-        if p.is_file() and not rel.startswith(".git/"):
+    try:
+        for _, rel in matches(pattern):
             out.append(rel)
             if len(out) >= 500:
                 out.append("[more files not shown]")
                 break
+    except ValueError as e:
+        return f"error: {e}"
     return "\n".join(out) or "no files match"
 
 
@@ -95,15 +110,17 @@ def search(pattern: str, glob: str = "**/*") -> str:
     except re.error as e:
         return f"error: {e}"
     hits = []
-    for p in sorted(ROOT.glob(glob)):
-        rel = p.relative_to(ROOT).as_posix()
-        if not p.is_file() or rel.startswith(".git/") or p.stat().st_size > 1_000_000:
-            continue
-        for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
-            if rx.search(line):
-                hits.append(f"{rel}:{n}: {line[:300]}")
-                if len(hits) >= 200:
-                    return "\n".join(hits + ["[more matches not shown]"])
+    try:
+        for p, rel in matches(glob):
+            if p.stat().st_size > 1_000_000:
+                continue
+            for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
+                if rx.search(line):
+                    hits.append(f"{rel}:{n}: {line[:300]}")
+                    if len(hits) >= 200:
+                        return "\n".join(hits + ["[more matches not shown]"])
+    except (OSError, ValueError) as e:
+        return f"error: {e}"
     return "\n".join(hits) or "no matches"
 
 
@@ -160,7 +177,7 @@ def run(command: str, packages: str = "./...", run_filter: str = "") -> str:
         return "error: packages may only contain letters, digits, . _ / - and spaces"
     pkgs = packages.split()
     argv = {
-        "build": ["go", "build", *pkgs],
+        "build": ["go", "build", "-o", os.devnull, *pkgs],
         "vet": ["go", "vet", *pkgs],
         "test": ["go", "test", "-race", "-count=1", *pkgs],
         "fmt": ["gofmt", "-l", "."],
@@ -172,11 +189,21 @@ def run(command: str, packages: str = "./...", run_filter: str = "") -> str:
         if not RUN_FILTER.match(run_filter):
             return "error: run_filter has characters that are not allowed"
         argv[3:3] = ["-run", run_filter]
-    env = {k: v for k, v in os.environ.items() if not k.startswith(SCRUBBED)}
+    go_bin = Path(shutil.which("go") or "go").parent
+    sandboxed = [
+        "sudo", "-n", "-u", SANDBOX, "--", "/usr/bin/env", "-i",
+        f"PATH={go_bin}:/usr/local/bin:/usr/bin:/bin",
+        f"HOME=/home/{SANDBOX}",
+        "GOFLAGS=-buildvcs=false",
+        *argv,
+    ]
     try:
-        done = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
+        done = subprocess.run(sandboxed, cwd=ROOT, capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired:
         return "error: the command took longer than 15 minutes"
+    finally:
+        # Nothing the code under test started may outlive the command.
+        subprocess.run(["sudo", "-n", "pkill", "-KILL", "-u", SANDBOX], capture_output=True)
     return clip(f"exit code {done.returncode}\n{done.stdout}{done.stderr}")
 
 

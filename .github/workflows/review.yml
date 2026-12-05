@@ -116,10 +116,12 @@ jobs:
           ref: ${{ steps.pr.outputs.branch }}
           fetch-depth: 0
           persist-credentials: false
+      # No cache: code under test could otherwise poison a cache saved under main's key.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: hashFiles('go.mod') != ''
         with:
           go-version-file: go.mod
+          cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -153,22 +155,34 @@ jobs:
           git diff --name-only --diff-filter=U > "$WORK/conflicts.txt"
           if [ -s "$WORK/conflicts.txt" ]; then echo "conflicts=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           jq -n --arg m "chore: merge $BASE into $BRANCH" '{commit_message: $m, summary: "Merged without conflicts."}' > "$WORK/result.json"
+      # Go runs as its own user: it can change the work tree, but not read this job's
+      # tokens, write .git, or leave anything running for the push.
+      - name: make a user for the go commands
+        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true'
+        run: |
+          sudo useradd --create-home --shell /usr/sbin/nologin gorun
+          d="$GITHUB_WORKSPACE"
+          while [ "$d" != /home ] && [ "$d" != / ]; do sudo setfacl -m u:gorun:x "$d"; d="$(dirname "$d")"; done
+          setfacl -R -m "u:gorun:rwX,d:u:gorun:rwX,d:u:$(id -un):rwX" .
+          setfacl -R -b .git
       - name: change
         if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true'
         env:
           MODE: ${{ steps.pr.outputs.mode }}
+          SANDBOX_USER: gorun
           ANTHROPIC_FEDERATION_RULE_ID: fdrl_013jBNF1qNQFms9sysRQ3y7G
           ANTHROPIC_ORGANIZATION_ID: 1c2d1460-8eb2-4ecf-a317-42ecbaf98f56
           ANTHROPIC_SERVICE_ACCOUNT_ID: svac_01LBGV4UJMVBwEk6NBYmuRPe
           ANTHROPIC_WORKSPACE_ID: wrkspc_018AMmfDBdL6pTfhWSPGWPwt
           ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-oidc
         run: |
-          curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE"
+          (umask 077; curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE")
           INSTRUCTION="$(cat "$WORK/instruction.txt")" python "$WORK/change.py"
       - name: commit
         id: commit
         run: |
+          if id gorun >/dev/null 2>&1; then sudo pkill -KILL -u gorun || true; fi
           jq -r .commit_message "$WORK/result.json" > "$WORK/message.txt"
           if [ ! -s "$WORK/message.txt" ] || [ "$(cat "$WORK/message.txt")" = "" ]; then echo "pushed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           git add -A
