@@ -5,6 +5,7 @@ version of each changed file from the checkout. Writes _review/review.json (inli
 only on lines the diff shows) and _review/summary.md. The model gets no tools.
 """
 
+import html
 import json
 import os
 import re
@@ -182,7 +183,8 @@ def main() -> int:
         if f["line"] in valid.get(f["path"], set()):
             comments.append({"path": f["path"], "line": f["line"], "side": "RIGHT", "body": body})
         else:
-            leftovers.append(f"- `{f['path']}:{f['line']}` {body}")
+            path = no_pings(re.sub(r"[`\r\n]", "", f["path"]))[:300]
+            leftovers.append(f"- `{path}:{f['line']}` {body}")
 
     if comments:
         (REVIEW_DIR / "review.json").write_text(json.dumps({"event": "COMMENT", "comments": comments}))
@@ -194,7 +196,7 @@ def main() -> int:
     if drafts:
         summary += ["", "Issue drafts:"]
         for d in drafts:
-            summary += ["", f"<details><summary>{no_pings(d['title'])}</summary>", "", no_pings(d["body"]), "", "</details>"]
+            summary += ["", f"<details><summary>{html.escape(no_pings(d['title']))}</summary>", "", no_pings(d["body"]), "", "</details>"]
     if truncated:
         summary += ["", "The diff was too large and was cut off, so the end of it was not reviewed."]
     (REVIEW_DIR / "summary.md").write_text("\n".join(summary)[:MAX_COMMENT] + "\n")
