@@ -93,7 +93,6 @@ jobs:
     env:
       PR: ${{ github.event.issue.number }}
       GH_REPO: ${{ github.repository }}
-      WORK: ${{ runner.temp }}/change
     steps:
       - name: check the pull request
         id: pr
@@ -107,8 +106,10 @@ jobs:
           [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ && "$base" =~ ^[A-Za-z0-9._/-]+$ ]]
           first="$(head -n1 <<<"$COMMENT")"
           if [[ "$first" == "@claude update"* ]]; then mode=update; else mode=fix; fi
+          WORK="$RUNNER_TEMP/change"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
           mkdir -p "$WORK"
-          { printf '%s\n' "${first#@claude $mode}"; tail -n +2 <<<"$COMMENT"; } > "$WORK/instruction.txt"
+          { printf '%s\n' "${first#"@claude $mode"}"; tail -n +2 <<<"$COMMENT"; } > "$WORK/instruction.txt"
           { echo "branch=$branch"; echo "base=$base"; echo "mode=$mode"; } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
