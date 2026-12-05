@@ -9,7 +9,7 @@ permissions: {}
 jobs:
   review:
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
       id-token: write
     uses: raven-clown/mothership/.github/workflows/review.yml@main
