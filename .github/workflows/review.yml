@@ -61,18 +61,21 @@ jobs:
           ANTHROPIC_WORKSPACE_ID: wrkspc_018AMmfDBdL6pTfhWSPGWPwt
           ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-oidc
         run: |
-          curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE"
+          (umask 077; curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE")
           python _mothership/.github/scripts/review.py
-      - name: post the inline comments
-        if: hashFiles('_review/review.json') != ''
+      # Posted with the Claude App token so the review shows as claude[bot]; the workflow
+      # token is the fallback where the app is not installed.
+      - name: post the review
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GH_REPO/pulls/$PR/reviews" --input _review/review.json > /dev/null
-      - name: post the summary
-        if: hashFiles('_review/summary.md') != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh pr comment "$PR" --body-file _review/summary.md
+          WORKFLOW_TOKEN: ${{ github.token }}
+        run: |
+          app="$RUNNER_TEMP/app-token"
+          if bash _mothership/.github/scripts/app-token.sh "$app"; then GH_TOKEN="$(cat "$app")"; else GH_TOKEN="$WORKFLOW_TOKEN"; fi
+          export GH_TOKEN
+          if [ -f _review/review.json ]; then gh api "repos/$GH_REPO/pulls/$PR/reviews" --input _review/review.json > /dev/null; fi
+          if [ -f _review/summary.md ]; then gh pr comment "$PR" --body-file _review/summary.md; fi
+          if [ -s "$app" ]; then gh api -X DELETE /installation/token --silent || true; fi
 
   change:
     name: fix or update on request
@@ -85,7 +88,8 @@ jobs:
       github.event.issue.author_association == 'OWNER'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Pushes use the Claude App token, so the workflow token only reads and comments.
+    # Pushes and comments use the Claude App token, so the workflow token only reads, and
+    # comments when the app is not installed.
     permissions:
       contents: read
       pull-requests: write
@@ -128,7 +132,9 @@ jobs:
       - name: install the api client
         run: |
           pip install --quiet anthropic==2.17.0
-          curl -sSfL https://raw.githubusercontent.com/raven-clown/mothership/main/.github/scripts/change.py -o "$WORK/change.py"
+          for f in change.py app-token.sh; do
+            curl -sSfL "https://raw.githubusercontent.com/raven-clown/mothership/main/.github/scripts/$f" -o "$WORK/$f"
+          done
       - name: gather the review and the diff
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,9 +142,9 @@ jobs:
           gh pr diff "$PR" > "$WORK/pr.diff"
           gh pr view "$PR" --json title,body > "$WORK/pr.json"
           gh api --paginate "repos/$GH_REPO/pulls/$PR/comments" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]" or .user.login == "raven-clown") | {path, line, body}]' > "$WORK/inline.json"
+            --jq '[.[] | select(.user.login | IN("claude[bot]", "github-actions[bot]", "raven-clown")) | {path, line, body}]' > "$WORK/inline.json"
           gh api --paginate "repos/$GH_REPO/issues/$PR/comments" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]" or .user.login == "raven-clown") | {user: .user.login, body}] | .[-10:]' > "$WORK/comments.json"
+            --jq '[.[] | select(.user.login | IN("claude[bot]", "github-actions[bot]", "raven-clown")) | {user: .user.login, body}] | .[-10:]' > "$WORK/comments.json"
       - name: identify commits
         run: |
           git config user.name "claude[bot]"
@@ -181,17 +187,21 @@ jobs:
           (umask 077; curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE")
           INSTRUCTION="$(cat "$WORK/instruction.txt")" python "$WORK/change.py"
+      # Runs even when the change failed: no app token is minted while the go user is alive.
+      - name: stop the go user
+        id: stop
+        if: always()
+        run: |
+          if ! id gorun >/dev/null 2>&1; then exit 0; fi
+          for _ in 1 2 3 4 5; do
+            sudo -n -u gorun /usr/bin/kill -KILL -- -1 2>/dev/null || true
+            pgrep -u gorun >/dev/null || break
+            sleep 1
+          done
+          if pgrep -u gorun >/dev/null; then echo "the go user still has processes running" >&2; exit 1; fi
       - name: commit
         id: commit
         run: |
-          if id gorun >/dev/null 2>&1; then
-            for _ in 1 2 3 4 5; do
-              sudo -n -u gorun /usr/bin/kill -KILL -- -1 2>/dev/null || true
-              pgrep -u gorun >/dev/null || break
-              sleep 1
-            done
-            if pgrep -u gorun >/dev/null; then echo "the go user still has processes running" >&2; exit 1; fi
-          fi
           jq -r .commit_message "$WORK/result.json" > "$WORK/message.txt"
           if [ ! -s "$WORK/message.txt" ] || [ "$(cat "$WORK/message.txt")" = "" ]; then echo "pushed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           git add -A
@@ -207,19 +217,21 @@ jobs:
         env:
           BRANCH: ${{ steps.pr.outputs.branch }}
         run: |
-          oidc="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=claude-code-github-action" | jq -r .value)"
-          echo "::add-mask::$oidc"
-          resp="$(curl -sS -X POST -H "Authorization: Bearer $oidc" https://api.anthropic.com/api/github/github-app-token-exchange)"
-          token="$(jq -r '.token // .app_token // empty' <<<"$resp")"
-          if [ -z "$token" ]; then echo "app token exchange failed: $(jq -c '.error.message // .message // "unknown"' <<<"$resp")" >&2; exit 1; fi
-          echo "::add-mask::$token"
-          git push --quiet "https://x-access-token:${token}@github.com/${GH_REPO}.git" "HEAD:refs/heads/${BRANCH}"
-          curl -sS -o /dev/null -X DELETE -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" https://api.github.com/installation/token || true
+          bash "$WORK/app-token.sh" "$RUNNER_TEMP/app-token"
+          GH_TOKEN="$(cat "$RUNNER_TEMP/app-token")"
+          export GH_TOKEN
+          rm -f "$RUNNER_TEMP/app-token"
+          # The credential goes to git through the environment, not the command line.
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="$auth" \
+            git push --quiet "https://github.com/${GH_REPO}.git" "HEAD:refs/heads/${BRANCH}"
+          gh api -X DELETE /installation/token --silent || true
       - name: report
         if: always()
         env:
-          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_TOKEN: ${{ github.token }}
+          STOPPED: ${{ steps.stop.outcome }}
           PUSHED: ${{ steps.commit.outputs.pushed }}
           SHA: ${{ steps.commit.outputs.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -231,4 +243,12 @@ jobs:
             else echo "No commit was made."; fi
             if [ -s "$WORK/result.json" ]; then echo; jq -r .summary "$WORK/result.json" | sed -E 's/@([A-Za-z0-9-])/@\xe2\x80\x8b\1/g'; fi
           } > "$WORK/report.md"
+          app="$RUNNER_TEMP/app-token"
+          if [ "$STOPPED" = success ] && [ -f "$WORK/app-token.sh" ] && bash "$WORK/app-token.sh" "$app"; then
+            GH_TOKEN="$(cat "$app")"
+          else
+            GH_TOKEN="$WORKFLOW_TOKEN"
+          fi
+          export GH_TOKEN
           gh pr comment "$PR" --body-file "$WORK/report.md"
+          if [ -s "$app" ]; then gh api -X DELETE /installation/token --silent || true; fi
