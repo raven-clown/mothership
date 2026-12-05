@@ -2,6 +2,7 @@
 # Usage: setup-repo.sh owner/name [ruleset.json]
 # Applies the shared merge rules, labels and security settings to a repository.
 set -eu
+[ $# -ge 1 ] || { echo "usage: setup-repo.sh owner/name [ruleset.json]" >&2; exit 2; }
 repo="$1"
 ruleset="${2:-ruleset.json}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
