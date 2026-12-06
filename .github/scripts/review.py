@@ -217,7 +217,7 @@ def render(data: dict, diff: str, head: str, inline: list[dict], notes: list[str
     earlier = []
     for e in data["earlier"]:
         c = index.get(e["comment_id"])
-        ref = "an earlier summary"
+        ref = "an earlier summary" if not e["comment_id"] else "an earlier finding"
         if c and c.get("html_url"):
             ref = f"[{plain_path(c.get('path') or '')}:{c.get('original_line') or c.get('line')}]({c['html_url']})"
         earlier.append(f"- {labels[e['status']]}: {ref} {no_pings(e['note']).strip()}")
@@ -234,7 +234,7 @@ def render(data: dict, diff: str, head: str, inline: list[dict], notes: list[str
     for n in notes:
         rest += ["", n]
 
-    summary = no_pings(data["summary"]).strip()
+    summary = no_pings(data["summary"]).strip() or "Review finished."
     body = [summary]
     if unplaced:
         body += ["", "Findings on lines this diff does not show:", "", "\n\n".join(unplaced)]
@@ -385,7 +385,7 @@ def main() -> int:
             user=user,
             tools=repo.read_tools(),
             # The diff and files start the context large, so the review gets more room than a change.
-            limits=Limits(max_context=800_000),
+            limits=Limits(max_context=700_000, max_seconds=45 * 60),
             output_format={"type": "json_schema", "schema": SCHEMA},
             final_prompt=FINAL_PROMPT,
         )

@@ -26,7 +26,7 @@ jobs:
       startsWith(github.event.comment.body, '@claude review') &&
       github.event.comment.author_association == 'OWNER'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     permissions:
       contents: read
       pull-requests: write
@@ -122,7 +122,7 @@ jobs:
       github.event.comment.author_association == 'OWNER' &&
       github.event.issue.author_association == 'OWNER'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     # Pushes and comments use the Claude App token, so the workflow token only reads, and
     # comments when the app is not installed.
     permissions:

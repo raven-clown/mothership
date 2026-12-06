@@ -94,7 +94,8 @@ class RenderTest(unittest.TestCase):
         d = data(
             summary="Two bugs, ask @someone.",
             findings=[finding(title="placed"), finding(title="unplaced", line=50, start_line=50)],
-            earlier=[{"comment_id": 7, "status": "fixed", "note": "ok"}, {"comment_id": 0, "status": "open", "note": "still"}],
+            earlier=[{"comment_id": 7, "status": "fixed", "note": "ok"}, {"comment_id": 0, "status": "open", "note": "still"},
+                     {"comment_id": 99, "status": "not_a_bug", "note": "fine"}],
             nits=[{"path": "a.go", "line": 1, "body": "n"}],
             outside=[{"path": "z.go", "line": 9, "body": "o"}],
         )
@@ -109,12 +110,18 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("placed**", body.replace("unplaced**", ""))
         self.assertIn("- fixed: [a.go:3](https://x/7) ok", body)
         self.assertIn("- still open: an earlier summary still", body)
+        self.assertIn("- not a bug: an earlier finding fine", body)
         self.assertIn("<details><summary>Nits (1)</summary>", body)
         self.assertIn("`z.go:9` o", body)
         self.assertTrue(body.endswith("note"))
         self.assertIn("**Bug: placed**", fallback)
         self.assertIn("**Bug: unplaced**", fallback)
         self.assertIn("Earlier findings:", fallback)
+
+    def test_blank_summary(self):
+        review, fallback = render(data(summary="  "), DIFF, "abc", [], [])
+        self.assertEqual(review["body"], "Review finished.")
+        self.assertEqual(fallback, "Review finished.\n")
 
     def test_schema_is_strict(self):
         def walk(s):

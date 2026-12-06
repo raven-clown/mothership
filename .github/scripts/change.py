@@ -279,7 +279,7 @@ def main() -> int:
             system=SYSTEM,
             user=user,
             tools=change.tools(),
-            limits=Limits(),
+            limits=Limits(max_seconds=50 * 60),
             done=lambda: bool(change.result),
         )
     except anthropic.APIStatusError as e:

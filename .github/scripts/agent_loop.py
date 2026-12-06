@@ -8,6 +8,7 @@ git subcommands with checked arguments. They hold no GitHub token and make no ne
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Callable
@@ -23,8 +24,28 @@ MAX_FILES = 1000
 REV = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/~^-]*(\.\.\.?[A-Za-z0-9_][A-Za-z0-9._/~^-]*)?$")
 
 
+CUT_OFF = "Your last response hit the output limit before it was complete. Give it again, more briefly."
+
+
 def clip(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
     return text if len(text) <= limit else text[:limit] + f"\n[cut: {len(text) - limit} more characters]"
+
+
+def glob_regex(pattern: str) -> re.Pattern:
+    """A glob as a regular expression: ** crosses directories, * and ? stay inside one."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out)
 
 
 @dataclass
@@ -111,18 +132,23 @@ class Repo:
     def list_files(self, args: dict) -> str:
         pattern = str(args.get("pattern") or "**/*")
         self.rel(pattern)
+        match = glob_regex(pattern)
         out = []
-        for p in sorted(self.root.glob(pattern)):
-            try:
-                rel = p.relative_to(self.root).as_posix()
-                if not self.inside(rel).is_file():
+        # os.walk without following symlinks, so a link to / or a loop cannot make the walk endless.
+        for top, dirs, files in os.walk(self.root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d != ".git")
+            for name in sorted(files):
+                rel = (Path(top) / name).relative_to(self.root).as_posix()
+                if not match.fullmatch(rel):
                     continue
-            except ValueError:
-                continue
-            out.append(rel)
-            if len(out) >= MAX_FILES:
-                out.append("[more files not shown]")
-                break
+                try:
+                    if not self.inside(rel).is_file():
+                        continue
+                except ValueError:
+                    continue
+                out.append(rel)
+                if len(out) >= MAX_FILES:
+                    return "\n".join(out + ["[more files not shown]"])
         return "\n".join(out) or "no files match"
 
     def search(self, args: dict) -> str:
@@ -220,6 +246,10 @@ class Limits:
     max_context: int = 600_000
     # Output tokens over the whole loop, thinking included.
     max_output: int = 400_000
+    # Wall-clock time, kept under the job's timeout so a long run still answers.
+    max_seconds: int = 45 * 60
+    # Characters of tool output added in one turn, so many calls at once cannot overflow the context.
+    max_turn_output: int = 150_000
 
 
 @dataclass
@@ -284,8 +314,9 @@ def run_loop(
     output_format: dict | None = None,
     final_prompt: str | None = None,
     done: Callable[[], bool] = lambda: False,
-    max_tokens: int = 64_000,
+    max_tokens: int = 128_000,
     log: Callable[[str], None] = print,
+    clock: Callable[[], float] = time.monotonic,
 ) -> LoopResult:
     """Run the model with tools until it answers without calling one.
 
@@ -298,7 +329,8 @@ def run_loop(
     output_config: dict = {"effort": EFFORT}
     if output_format:
         output_config["format"] = output_format
-    closing = False
+    closing = retried = False
+    started = clock()
     while True:
         params = dict(
             model=MODEL,
@@ -329,6 +361,12 @@ def run_loop(
             messages.append({"role": "assistant", "content": content})
             continue
         calls = [b for b in content if b.type == "tool_use"]
+        if not calls and message.stop_reason == "max_tokens" and not retried:
+            # The answer was cut off; ask once for it again rather than lose the whole run.
+            retried = True
+            messages.append({"role": "assistant", "content": content})
+            messages.append({"role": "user", "content": CUT_OFF})
+            continue
         if not calls:
             result.stop = "done" if message.stop_reason == "end_turn" else message.stop_reason
             return result
@@ -338,6 +376,7 @@ def run_loop(
 
         messages.append({"role": "assistant", "content": content})
         results = []
+        spent = 0
         for block in calls:
             if message.stop_reason == "max_tokens":
                 # The last call may be cut off, so none of this turn's calls run.
@@ -346,13 +385,20 @@ def run_loop(
                 continue
             result.calls.append(block.name)
             log(f"turn {result.turns}: {block.name} {str(block.input)[:200]}")
-            results.append(call_tool(by_name, block))
+            out = call_tool(by_name, block)
+            if spent + len(out["content"]) > limits.max_turn_output:
+                out = {"type": "tool_result", "tool_use_id": block.id, "is_error": True,
+                       "content": "error: too much tool output in one turn; ask again for less, such as a line range"}
+            spent += len(out["content"])
+            results.append(out)
         if done():
             result.stop = "done"
             return result
 
-        over = (result.turns >= limits.max_turns or context_size(message.usage) >= limits.max_context
-                or result.output_tokens >= limits.max_output)
+        # The next request holds this one, its output and the new tool results (about 3 characters a token).
+        next_context = context_size(message.usage) + (message.usage.output_tokens or 0) + spent // 3
+        over = (result.turns >= limits.max_turns or next_context >= limits.max_context
+                or result.output_tokens >= limits.max_output or clock() - started >= limits.max_seconds)
         if over:
             if final_prompt is None:
                 result.stop = "limit"

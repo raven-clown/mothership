@@ -77,6 +77,36 @@ class LoopTest(unittest.TestCase):
         client = FakeClient([message([tool_use("1", "echo", {"word": "a"})], "tool_use", output_tokens=50)])
         self.assertEqual(run(client, [echo_tool([])], limits=Limits(max_output=50)).stop, "limit")
 
+    def test_time_cap(self):
+        now = iter([0, 10_000])
+        client = FakeClient([message([tool_use("1", "echo", {"word": "a"})], "tool_use"), message([text("x")])])
+        result = run(client, [echo_tool([])], limits=Limits(max_seconds=60), final_prompt="now", clock=lambda: next(now))
+        self.assertTrue(result.limited)
+
+    def test_tool_output_per_turn_is_capped(self):
+        big = Tool("big", "Big output.", schema({}, []), lambda _: "x" * 80)
+        client = FakeClient([
+            message([tool_use(str(i), "big", {}) for i in range(3)], "tool_use"),
+            message([text("ok")]),
+        ])
+        run(client, [big], limits=Limits(max_turn_output=200))
+        results = client.requests[1]["messages"][2]["content"]
+        self.assertEqual([r.get("is_error", False) for r in results], [False, False, True])
+
+    def test_pending_tool_output_counts_toward_the_context_cap(self):
+        big = Tool("big", "Big output.", schema({}, []), lambda _: "x" * 3000)
+        client = FakeClient([message([tool_use("1", "big", {})], "tool_use"), message([text("x")])])
+        result = run(client, [big], limits=Limits(max_context=1000), final_prompt="now")
+        self.assertTrue(result.limited)
+
+    def test_a_cut_off_answer_is_asked_for_again_once(self):
+        client = FakeClient([message([text('{"a": ')], "max_tokens"), message([text('{"a": 1}')])])
+        result = run(client, [], limits=Limits())
+        self.assertEqual(result.final_text(), '{"a": 1}')
+        self.assertEqual(client.requests[1]["messages"][-1]["role"], "user")
+        client = FakeClient([message([text("x")], "max_tokens"), message([text("y")], "max_tokens")])
+        self.assertEqual(run(client, [], limits=Limits()).stop, "max_tokens")
+
     def test_refusal_stops_without_running_tools(self):
         seen = []
         client = FakeClient([message([tool_use("1", "echo", {"word": "a"})], "refusal")])
@@ -166,6 +196,9 @@ class RepoToolsTest(unittest.TestCase):
     def test_list_files(self):
         out = self.repo.list_files({"pattern": "**/*.md"}).splitlines()
         self.assertEqual(out, ["docs/b.md"])
+        self.assertEqual(self.repo.list_files({"pattern": "**/*.go"}), "a.go", "**/ also matches the root")
+        self.assertEqual(self.repo.list_files({"pattern": "*.md"}), "no files match", "* stays in one directory")
+        self.assertEqual(self.repo.list_files({"pattern": "docs/**"}), "docs/b.md")
         self.assertNotIn(".git/", self.repo.list_files({}))
         with self.assertRaises(ValueError):
             self.repo.list_files({"pattern": "../*"})
