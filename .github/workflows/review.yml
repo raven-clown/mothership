@@ -4,6 +4,12 @@ on:
   issue_comment:
     types: [created]
   workflow_call:
+    inputs:
+      test-command:
+        description: Shell command that builds and tests the project. "@claude fix" and "@claude resolve" run it before they push, and stop if it fails.
+        type: string
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -20,7 +26,7 @@ jobs:
       startsWith(github.event.comment.body, '@claude review') &&
       github.event.comment.author_association == 'OWNER'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: write
@@ -31,30 +37,47 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 1
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
           repository: raven-clown/mothership
           ref: main
           path: _mothership
           sparse-checkout: .github/scripts
+          persist-credentials: false
+      # Everything that needs the GitHub token is fetched here, so the review step holds none.
+      - name: fetch the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir _review
+          gh pr view "$PR" --json title,body,baseRefName,headRefOid,files > _review/pr.json
+          sha="$(jq -r .headRefOid _review/pr.json)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          # GitHub refuses very large diffs, and a push during this step changes the head.
+          # Either way review.py takes the diff from the checkout instead.
+          gh pr diff "$PR" > _review/pr.diff || : > _review/pr.diff
+          if [ "$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" != "$sha" ]; then : > _review/pr.diff; fi
+          # Earlier rounds, so the review can say which of its findings are fixed.
+          gh api --paginate "repos/$GH_REPO/pulls/$PR/reviews" | jq -s 'add // []' > _review/reviews.json
+          gh api --paginate "repos/$GH_REPO/pulls/$PR/comments" | jq -s 'add // []' > _review/inline.json
+          gh api --paginate "repos/$GH_REPO/issues/$PR/comments" | jq -s 'add // []' > _review/comments.json
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # The head commit, with history for git log and blame. Nothing from it is run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.sha }}
+          path: head
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: install the api client
         run: pip install --quiet anthropic==2.17.0
-      # The diff is fetched here so the review step holds no GitHub token.
-      - name: fetch the pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir _review
-          gh pr diff "$PR" > _review/pr.diff
-          gh pr view "$PR" --json title,body,baseRefName,files > _review/pr.json
       - name: review
+        working-directory: head
         env:
+          REVIEW_DIR: ${{ github.workspace }}/_review
+          COMMENT: ${{ github.event.comment.body }}
           ANTHROPIC_FEDERATION_RULE_ID: fdrl_013jBNF1qNQFms9sysRQ3y7G
           ANTHROPIC_ORGANIZATION_ID: 1c2d1460-8eb2-4ecf-a317-42ecbaf98f56
           ANTHROPIC_SERVICE_ACCOUNT_ID: svac_01LBGV4UJMVBwEk6NBYmuRPe
@@ -63,9 +86,11 @@ jobs:
         run: |
           (umask 077; curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE")
-          python _mothership/.github/scripts/review.py
+          python ../_mothership/.github/scripts/review.py
       # Posted with the Claude App token so the review shows as claude[bot]; the workflow
-      # token is the fallback where the app is not installed.
+      # token is the fallback where the app is not installed. If GitHub refuses the review,
+      # for example over a line it will not take a comment on, the same text goes up as one
+      # comment instead.
       - name: post the review
         env:
           WORKFLOW_TOKEN: ${{ github.token }}
@@ -73,21 +98,31 @@ jobs:
           app="$RUNNER_TEMP/app-token"
           if bash _mothership/.github/scripts/app-token.sh "$app"; then GH_TOKEN="$(cat "$app")"; else GH_TOKEN="$WORKFLOW_TOKEN"; fi
           export GH_TOKEN
-          if [ -f _review/review.json ]; then gh api "repos/$GH_REPO/pulls/$PR/reviews" --input _review/review.json > /dev/null; fi
-          if [ -f _review/summary.md ]; then gh pr comment "$PR" --body-file _review/summary.md; fi
+          if ! gh api "repos/$GH_REPO/pulls/$PR/reviews" --input _review/review.json > /dev/null; then
+            gh pr comment "$PR" --body-file _review/fallback.md
+          fi
           if [ -s "$app" ]; then gh api -X DELETE /installation/token --silent || true; fi
+      - name: report a failed run
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh pr comment "$PR" --body "The review run failed, nothing was posted: $RUN_URL"
 
   change:
-    name: fix or update on request
+    name: fix or resolve on request
     # Only the owner's own branches: this job runs the pull request's code with a shell.
+    # "@claude update" is the old name of "@claude resolve".
     if: >-
       github.repository_owner == 'raven-clown' &&
       github.event.issue.pull_request &&
-      (startsWith(github.event.comment.body, '@claude fix') || startsWith(github.event.comment.body, '@claude update')) &&
+      (startsWith(github.event.comment.body, '@claude fix') || startsWith(github.event.comment.body, '@claude resolve') ||
+       startsWith(github.event.comment.body, '@claude update')) &&
       github.event.comment.author_association == 'OWNER' &&
       github.event.issue.author_association == 'OWNER'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     # Pushes and comments use the Claude App token, so the workflow token only reads, and
     # comments when the app is not installed.
     permissions:
@@ -97,6 +132,7 @@ jobs:
     env:
       PR: ${{ github.event.issue.number }}
       GH_REPO: ${{ github.repository }}
+      TEST_COMMAND: ${{ inputs.test-command || '' }}
     steps:
       - name: check the pull request
         id: pr
@@ -109,11 +145,15 @@ jobs:
           base="$(gh pr view "$PR" --json baseRefName --jq .baseRefName)"
           [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ && "$base" =~ ^[A-Za-z0-9._/-]+$ ]]
           first="$(head -n1 <<<"$COMMENT")"
-          if [[ "$first" == "@claude update"* ]]; then mode=update; else mode=fix; fi
+          case "$first" in
+            "@claude resolve"*) mode=resolve word=resolve ;;
+            "@claude update"*) mode=resolve word=update ;;
+            *) mode=fix word=fix ;;
+          esac
           WORK="$RUNNER_TEMP/change"
           echo "WORK=$WORK" >> "$GITHUB_ENV"
           mkdir -p "$WORK"
-          { printf '%s\n' "${first#"@claude $mode"}"; tail -n +2 <<<"$COMMENT"; } > "$WORK/instruction.txt"
+          { printf '%s\n' "${first#"@claude $word"}"; tail -n +2 <<<"$COMMENT"; } > "$WORK/instruction.txt"
           { echo "branch=$branch"; echo "base=$base"; echo "mode=$mode"; } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -132,14 +172,14 @@ jobs:
       - name: install the api client
         run: |
           pip install --quiet anthropic==2.17.0
-          for f in change.py app-token.sh; do
+          for f in change.py agent_loop.py app-token.sh; do
             curl -sSfL "https://raw.githubusercontent.com/raven-clown/mothership/main/.github/scripts/$f" -o "$WORK/$f"
           done
       - name: gather the review and the diff
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh pr diff "$PR" > "$WORK/pr.diff"
+          gh pr diff "$PR" > "$WORK/pr.diff" || : > "$WORK/pr.diff"
           gh pr view "$PR" --json title,body > "$WORK/pr.json"
           gh api --paginate "repos/$GH_REPO/pulls/$PR/comments" \
             --jq '[.[] | select(.user.login | IN("claude[bot]", "github-actions[bot]", "raven-clown")) | {path, line, body}]' > "$WORK/inline.json"
@@ -151,21 +191,24 @@ jobs:
           git config user.email "209825114+claude[bot]@users.noreply.github.com"
       - name: merge the base branch
         id: merge
-        if: steps.pr.outputs.mode == 'update'
+        if: steps.pr.outputs.mode == 'resolve'
         env:
           BASE: ${{ steps.pr.outputs.base }}
           BRANCH: ${{ steps.pr.outputs.branch }}
         run: |
           git fetch --quiet origin "$BASE"
-          git merge --no-ff --no-commit "origin/$BASE" || true
+          # zdiff3 shows the common ancestor inside each conflict, which the resolver reads.
+          git -c merge.conflictStyle=zdiff3 merge --no-ff --no-commit "origin/$BASE" || true
           git diff --name-only --diff-filter=U > "$WORK/conflicts.txt"
           if [ -s "$WORK/conflicts.txt" ]; then echo "conflicts=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # With a test command, change.py runs it before the merge is pushed.
+          if [ -n "$TEST_COMMAND" ]; then echo "conflicts=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           jq -n --arg m "chore: merge $BASE into $BRANCH" '{commit_message: $m, summary: "Merged without conflicts."}' > "$WORK/result.json"
       # Go runs as its own user: it can change the work tree, but not read this job's
       # tokens or leave anything running for the push. The git directory moves where
       # that user cannot write, so a .git it plants in the work tree is never used.
       - name: make a user for the go commands
-        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true'
+        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true' || (steps.pr.outputs.mode == 'resolve' && env.TEST_COMMAND != '')
         run: |
           mv .git "$RUNNER_TEMP/repo.git"
           { echo "GIT_DIR=$RUNNER_TEMP/repo.git"; echo "GIT_WORK_TREE=$GITHUB_WORKSPACE"; } >> "$GITHUB_ENV"
@@ -174,9 +217,11 @@ jobs:
           while [ "$d" != /home ] && [ "$d" != / ]; do sudo setfacl -m u:gorun:x "$d"; d="$(dirname "$d")"; done
           setfacl -R -m "u:gorun:rwX,d:u:gorun:rwX,d:u:$(id -un):rwX" .
       - name: change
-        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true'
+        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true' || (steps.pr.outputs.mode == 'resolve' && env.TEST_COMMAND != '')
         env:
           MODE: ${{ steps.pr.outputs.mode }}
+          BASE: ${{ steps.pr.outputs.base }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
           SANDBOX_USER: gorun
           ANTHROPIC_FEDERATION_RULE_ID: fdrl_013jBNF1qNQFms9sysRQ3y7G
           ANTHROPIC_ORGANIZATION_ID: 1c2d1460-8eb2-4ecf-a317-42ecbaf98f56
@@ -206,7 +251,7 @@ jobs:
           if [ ! -s "$WORK/message.txt" ] || [ "$(cat "$WORK/message.txt")" = "" ]; then echo "pushed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           git add -A
           if git diff --cached --name-only | grep -q '^\.github/workflows/'; then echo "workflow files changed" >&2; exit 1; fi
-          if git diff --cached | grep -qE '^\+(<<<<<<<|>>>>>>>) '; then echo "conflict markers left" >&2; exit 1; fi
+          if git diff --cached | grep -qE '^\+(<<<<<<<|>>>>>>>|[|]{7})( |$)'; then echo "conflict markers left" >&2; exit 1; fi
           if git diff --cached --quiet && ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then echo "pushed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           git commit --quiet -F "$WORK/message.txt"
           echo "pushed=true" >> "$GITHUB_OUTPUT"
