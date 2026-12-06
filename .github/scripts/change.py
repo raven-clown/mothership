@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from agent_loop import Limits, Repo, Tool, clip, run_loop, schema
+from agent_loop import Limits, Repo, Tool, clip, run_loop, schema, split_effort
 
 MAX_CTX = 300_000
 PKGS = re.compile(r"^[A-Za-z0-9_./-]+( [A-Za-z0-9_./-]+)*$")
@@ -240,7 +240,7 @@ def main() -> int:
     mode = os.environ["MODE"]
     test_command = os.environ.get("TEST_COMMAND", "").strip()
     merge_message = f"chore: merge {os.environ.get('BASE', '')} into {os.environ.get('BRANCH', '')}"
-    instruction = os.environ.get("INSTRUCTION", "").strip()
+    effort, instruction = split_effort(os.environ.get("INSTRUCTION", ""))
     repo = Repo(Path.cwd())
     change = Change(repo, Sandbox(os.environ["SANDBOX_USER"], repo.root), test_command)
     conflicts = [f for f in load(work, "conflicts.txt").splitlines() if f.strip()]
@@ -281,6 +281,7 @@ def main() -> int:
             tools=change.tools(),
             limits=Limits(max_seconds=50 * 60),
             done=lambda: bool(change.result),
+            effort=effort,
         )
     except anthropic.APIStatusError as e:
         print(f"messages api failed: {e.status_code} {e.message}", file=sys.stderr)

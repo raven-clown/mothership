@@ -17,7 +17,7 @@ import re
 import sys
 from pathlib import Path
 
-from agent_loop import Limits, LoopResult, Repo, clip, run_loop
+from agent_loop import Limits, LoopResult, Repo, clip, run_loop, split_effort
 
 MAX_DIFF = 800_000
 MAX_FILE = 100_000
@@ -320,10 +320,12 @@ def touched_files(repo: Repo, files: list[dict]) -> str:
     return "\n".join(parts)
 
 
-def owner_request(comment: str) -> str:
+def owner_request(comment: str) -> tuple[str, str]:
+    """The effort level and the note in "@claude review [level] [note]"."""
     first, _, rest = comment.partition("\n")
     first = first.removeprefix("@claude review").strip()
-    return clip("\n".join(x for x in (first, rest.strip()) if x), 4000)
+    effort, text = split_effort("\n".join(x for x in (first, rest.strip()) if x))
+    return effort, clip(text, 4000)
 
 
 def load_json(path: Path, default):
@@ -362,6 +364,7 @@ def main() -> int:
         diff = diff[:MAX_DIFF]
         notes.append("The diff was too large and was cut off, so its end was only reviewed through the tools.")
 
+    effort, request = owner_request(os.environ.get("COMMENT", ""))
     inline = load_json(out / "inline.json", [])
     memory, last = earlier_rounds(load_json(out / "reviews.json", []), inline, load_json(out / "comments.json", []))
     pr_info = json.dumps({k: pr.get(k) for k in ("title", "body", "baseRefName")}, ensure_ascii=False)
@@ -370,7 +373,7 @@ def main() -> int:
     user = "\n\n".join([
         f"Review pull request #{pr_number} in {repo_name}, head commit {head}. {refs}",
         f"<project>\n{project_docs(repo, base)}\n</project>",
-        f"<owner_request>\n{owner_request(os.environ.get('COMMENT', ''))}\n</owner_request>",
+        f"<owner_request>\n{request}\n</owner_request>",
         f"<pr>\n{pr_info}\n</pr>",
         f"<earlier_rounds>\n{memory or 'None.'}\n</earlier_rounds>",
         f"<since_last_review>\n{since_last_review(repo, last, head)}\n</since_last_review>",
@@ -388,6 +391,7 @@ def main() -> int:
             limits=Limits(max_context=700_000, max_seconds=45 * 60),
             output_format={"type": "json_schema", "schema": SCHEMA},
             final_prompt=FINAL_PROMPT,
+            effort=effort,
         )
     except anthropic.APIStatusError as e:
         print(f"messages api failed: {e.status_code} {e.message}", file=sys.stderr)
@@ -396,7 +400,7 @@ def main() -> int:
         print(f"messages api unreachable: {e}", file=sys.stderr)
         return 1
 
-    print(f"stop {result.stop}, {result.turns} turns, {len(result.calls)} tool calls, "
+    print(f"effort {effort}, stop {result.stop}, {result.turns} turns, {len(result.calls)} tool calls, "
           f"input {result.input_tokens}, output {result.output_tokens}")
     if result.stop == "refusal":
         text = "The automated review declined this pull request. Review it by hand.\n"

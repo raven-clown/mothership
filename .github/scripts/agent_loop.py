@@ -14,7 +14,10 @@ from pathlib import Path, PurePosixPath
 from typing import Callable
 
 MODEL = "claude-opus-5-5"
-EFFORT = "max"
+# Adaptive thinking already decides how much to think on each turn; effort sets how far it
+# may go. The owner can ask for another level per run, see split_effort.
+EFFORT = "high"
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MAX_READ_LINES = 2000
 MAX_TOOL_OUTPUT = 30_000
 MAX_MATCHES = 300
@@ -25,6 +28,14 @@ REV = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/~^-]*(\.\.\.?[A-Za-z0-9_][A-Za-z0-9
 
 
 CUT_OFF = "Your last response hit the output limit before it was complete. Give it again, more briefly."
+
+
+def split_effort(text: str) -> tuple[str, str]:
+    """Take an effort level off the front of the owner's text: "max look at auth" gives ("max", "look at auth")."""
+    parts = text.strip().split(maxsplit=1)
+    if parts and parts[0].lower() in EFFORTS:
+        return parts[0].lower(), parts[1].strip() if len(parts) > 1 else ""
+    return EFFORT, text.strip()
 
 
 def clip(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
@@ -317,6 +328,7 @@ def run_loop(
     max_tokens: int = 128_000,
     log: Callable[[str], None] = print,
     clock: Callable[[], float] = time.monotonic,
+    effort: str = EFFORT,
 ) -> LoopResult:
     """Run the model with tools until it answers without calling one.
 
@@ -326,7 +338,7 @@ def run_loop(
     by_name = {t.name: t for t in tools}
     messages: list[dict] = [{"role": "user", "content": user}]
     result = LoopResult(stop="")
-    output_config: dict = {"effort": EFFORT}
+    output_config: dict = {"effort": effort}
     if output_format:
         output_config["format"] = output_format
     closing = retried = False

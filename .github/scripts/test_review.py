@@ -181,8 +181,9 @@ class MemoryTest(unittest.TestCase):
             self.assertIn("first review", since_last_review(repo, None, head))
 
     def test_owner_request(self):
-        self.assertEqual(owner_request("@claude review focus on auth\nand the cache"), "focus on auth\nand the cache")
-        self.assertEqual(owner_request("@claude review"), "")
+        self.assertEqual(owner_request("@claude review focus on auth\nand the cache"), ("high", "focus on auth\nand the cache"))
+        self.assertEqual(owner_request("@claude review max focus on auth"), ("max", "focus on auth"))
+        self.assertEqual(owner_request("@claude review"), ("high", ""))
 
 
 if __name__ == "__main__":

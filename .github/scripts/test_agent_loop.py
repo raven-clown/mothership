@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_loop import Limits, Repo, Tool, echo_content, run_loop, schema
+from agent_loop import Limits, Repo, Tool, echo_content, run_loop, schema, split_effort
 from fakes import FakeClient, fallback, git_repo, message, text, thinking, tool_use
 
 
@@ -37,8 +37,17 @@ class LoopTest(unittest.TestCase):
         self.assertEqual([r["tool_use_id"] for r in results], ["1", "2"], "all results in one message, in order")
         self.assertEqual(results[0]["content"], "echo a")
         self.assertNotIn("tool_choice", client.requests[0])
-        self.assertEqual(client.requests[0]["output_config"]["effort"], "max")
+        self.assertEqual(client.requests[0]["output_config"]["effort"], "high")
         self.assertEqual(result.turns, 2)
+
+    def test_effort(self):
+        client = FakeClient([message([text("x")])])
+        run(client, [], limits=Limits(), effort="max")
+        self.assertEqual(client.requests[0]["output_config"]["effort"], "max")
+        self.assertEqual(split_effort("max look at auth"), ("max", "look at auth"))
+        self.assertEqual(split_effort("XHIGH\nfix the race"), ("xhigh", "fix the race"))
+        self.assertEqual(split_effort("maximum care please"), ("high", "maximum care please"))
+        self.assertEqual(split_effort(""), ("high", ""))
 
     def test_tool_errors_come_back_as_errors(self):
         client = FakeClient([
