@@ -13,10 +13,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: review-${{ github.repository }}-${{ github.event.issue.number }}
-  cancel-in-progress: false
-
 jobs:
   review:
     name: review on request
@@ -27,6 +23,11 @@ jobs:
       github.event.comment.author_association == 'OWNER'
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    # On the job, not the workflow: every comment starts a run, and a run that joins the
+    # group cancels the one already waiting there.
+    concurrency:
+      group: review-${{ github.repository }}-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: write
@@ -123,6 +124,9 @@ jobs:
       github.event.issue.author_association == 'OWNER'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    concurrency:
+      group: change-${{ github.repository }}-${{ github.event.issue.number }}
+      cancel-in-progress: false
     # Pushes and comments use the Claude App token, so the workflow token only reads, and
     # comments when the app is not installed.
     permissions:
@@ -197,18 +201,23 @@ jobs:
           BRANCH: ${{ steps.pr.outputs.branch }}
         run: |
           git fetch --quiet origin "$BASE"
+          if git merge-base --is-ancestor "origin/$BASE" HEAD; then
+            jq -n --arg b "$BASE" '{commit_message: "", summary: "The branch already has everything in \($b), so there was nothing to merge."}' > "$WORK/result.json"
+            exit 0
+          fi
           # zdiff3 shows the common ancestor inside each conflict, which the resolver reads.
           git -c merge.conflictStyle=zdiff3 merge --no-ff --no-commit "origin/$BASE" || true
+          # A merge that stopped for any reason other than conflicts leaves no MERGE_HEAD.
+          git rev-parse -q --verify MERGE_HEAD > /dev/null
           git diff --name-only --diff-filter=U > "$WORK/conflicts.txt"
-          if [ -s "$WORK/conflicts.txt" ]; then echo "conflicts=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           # With a test command, change.py runs it before the merge is pushed.
-          if [ -n "$TEST_COMMAND" ]; then echo "conflicts=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ -s "$WORK/conflicts.txt" ] || [ -n "$TEST_COMMAND" ]; then echo "change=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           jq -n --arg m "chore: merge $BASE into $BRANCH" '{commit_message: $m, summary: "Merged without conflicts."}' > "$WORK/result.json"
       # Go runs as its own user: it can change the work tree, but not read this job's
       # tokens or leave anything running for the push. The git directory moves where
       # that user cannot write, so a .git it plants in the work tree is never used.
       - name: make a user for the go commands
-        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true' || (steps.pr.outputs.mode == 'resolve' && env.TEST_COMMAND != '')
+        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.change == 'true'
         run: |
           mv .git "$RUNNER_TEMP/repo.git"
           { echo "GIT_DIR=$RUNNER_TEMP/repo.git"; echo "GIT_WORK_TREE=$GITHUB_WORKSPACE"; } >> "$GITHUB_ENV"
@@ -217,7 +226,7 @@ jobs:
           while [ "$d" != /home ] && [ "$d" != / ]; do sudo setfacl -m u:gorun:x "$d"; d="$(dirname "$d")"; done
           setfacl -R -m "u:gorun:rwX,d:u:gorun:rwX,d:u:$(id -un):rwX" .
       - name: change
-        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.conflicts == 'true' || (steps.pr.outputs.mode == 'resolve' && env.TEST_COMMAND != '')
+        if: steps.pr.outputs.mode == 'fix' || steps.merge.outputs.change == 'true'
         env:
           MODE: ${{ steps.pr.outputs.mode }}
           BASE: ${{ steps.pr.outputs.base }}

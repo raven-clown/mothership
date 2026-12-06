@@ -343,6 +343,11 @@ def run_loop(
         output_config["format"] = output_format
     closing = retried = False
     started = clock()
+
+    def capped(context: int) -> bool:
+        return (result.turns >= limits.max_turns or context >= limits.max_context
+                or result.output_tokens >= limits.max_output or clock() - started >= limits.max_seconds)
+
     while True:
         params = dict(
             model=MODEL,
@@ -370,6 +375,9 @@ def run_loop(
             return result
         content = echo_content(message.content)
         if message.stop_reason == "pause_turn":
+            if capped(context_size(message.usage) + (message.usage.output_tokens or 0)):
+                result.stop = "limit"
+                return result
             messages.append({"role": "assistant", "content": content})
             continue
         calls = [b for b in content if b.type == "tool_use"]
@@ -409,9 +417,7 @@ def run_loop(
 
         # The next request holds this one, its output and the new tool results (about 3 characters a token).
         next_context = context_size(message.usage) + (message.usage.output_tokens or 0) + spent // 3
-        over = (result.turns >= limits.max_turns or next_context >= limits.max_context
-                or result.output_tokens >= limits.max_output or clock() - started >= limits.max_seconds)
-        if over:
+        if capped(next_context):
             if final_prompt is None:
                 result.stop = "limit"
                 return result

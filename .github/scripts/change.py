@@ -23,6 +23,9 @@ MAX_CTX = 300_000
 PKGS = re.compile(r"^[A-Za-z0-9_./-]+( [A-Za-z0-9_./-]+)*$")
 RUN_FILTER = re.compile(r"^[A-Za-z0-9_|^$.*()/-]+$")
 OPEN, ANCESTOR, MIDDLE, CLOSE = "<<<<<<<", "|||||||", "=======", ">>>>>>>"
+TEST_TIMEOUT = 30 * 60
+# The job stops at 120 minutes. This leaves room for setup before this script and the push after it.
+BUDGET = 105 * 60
 
 SYSTEM = """You change code on a pull request branch of an open source project, most often
 written in Go, using only the tools given. The checkout is the pull request branch.
@@ -93,8 +96,15 @@ class Sandbox:
 
     def __init__(self, user: str, root: Path):
         self.user, self.root = user, root
+        # A time.monotonic() value no command may run past, or None.
+        self.deadline: float | None = None
 
     def run(self, argv: list[str], timeout: int = 900) -> str:
+        if self.deadline is not None:
+            left = int(self.deadline - time.monotonic())
+            if left < 60:
+                return "error: no time is left to run commands; call finish with what you have"
+            timeout = min(timeout, left)
         go_bin = Path(shutil.which("go") or "go").parent
         sandboxed = [
             "sudo", "-n", "-u", self.user, "--", "/usr/bin/env", "-i",
@@ -126,15 +136,38 @@ def passed(output: str) -> bool:
     return output.startswith("exit code 0\n")
 
 
+def untracked(repo: Repo) -> set[str]:
+    return {p for p in repo.git("ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if p}
+
+
+def remove_new_files(repo: Repo, keep: set[str]) -> list[str]:
+    """Delete untracked files not in keep, such as a binary or a log the test command left,
+    so the commit step does not pick them up."""
+    removed = []
+    for name in sorted(untracked(repo) - keep):
+        try:
+            repo.rel(name)
+        except ValueError:
+            continue
+        p = repo.root / name
+        if p.is_file() or p.is_symlink():
+            p.unlink()
+            removed.append(name)
+    return removed
+
+
 class Change:
     def __init__(self, repo: Repo, sandbox: Sandbox, test_command: str):
         self.repo, self.sandbox, self.test_command = repo, sandbox, test_command
         self.result: dict = {}
+        # Files write_file made, kept even when they are new.
+        self.written: set[str] = set()
 
     def write_file(self, args: dict) -> str:
         p = self.repo.inside(str(args["path"]), writing=True)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(str(args["content"]))
+        self.written.add(p.relative_to(self.repo.root).as_posix())
         return f"wrote {args['path']}"
 
     def replace_in_file(self, args: dict) -> str:
@@ -152,7 +185,7 @@ class Change:
         if command == "check":
             if not self.test_command:
                 return "error: this project has no test command; use build, vet and test"
-            return self.sandbox.run(["bash", "-c", self.test_command], timeout=1800)
+            return self.sandbox.run(["bash", "-c", self.test_command], timeout=TEST_TIMEOUT)
         if not (self.repo.root / "go.mod").is_file():
             return "error: this repository has no go.mod"
         packages = str(args.get("packages") or "./...")
@@ -215,6 +248,25 @@ def code_block(text: str) -> str:
     return f"{bar}\n{text.strip()}\n{bar}"
 
 
+def clean_merge(change: Change, merge_message: str) -> str:
+    """Finish a merge that had no conflicts.
+
+    Sets change.result when there is nothing more to do, and otherwise returns the test
+    command's failure for the loop to fix.
+    """
+    if change.repo.git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode != 0:
+        change.result = {"commit_message": "", "summary": "Nothing was merged: the merge of the base branch did not start."}
+        return ""
+    if not change.test_command:
+        change.result = {"commit_message": merge_message, "summary": "Merged without conflicts."}
+        return ""
+    out = change.sandbox.run(["bash", "-c", change.test_command], timeout=TEST_TIMEOUT)
+    if passed(out):
+        change.result = {"commit_message": merge_message, "summary": "Merged without conflicts, and the test command passed."}
+        return ""
+    return f"<test_command_failure>\n{out}\n</test_command_failure>\n\n"
+
+
 def settle(change: Change, mode: str, conflicts: list[str], merge_message: str) -> dict:
     """Check the model's result before anything is committed."""
     result = change.result
@@ -226,16 +278,25 @@ def settle(change: Change, mode: str, conflicts: list[str], merge_message: str) 
         elif result["commit_message"]:
             result["commit_message"] = merge_message
     if result["commit_message"] and change.test_command:
-        out = change.sandbox.run(["bash", "-c", change.test_command], timeout=1800)
+        out = change.sandbox.run(["bash", "-c", change.test_command], timeout=TEST_TIMEOUT)
         if not passed(out):
             result["commit_message"] = ""
             result["summary"] += f"\n\nThe test command failed, so nothing was pushed:\n\n{code_block(out[-3000:])}"
     return result
 
 
+def finish_run(change: Change, work: Path, keep: set[str]) -> int:
+    removed = remove_new_files(change.repo, keep | change.written | {"go.sum"})
+    if removed:
+        print(f"removed files the commands left: {', '.join(removed)}")
+    (work / "result.json").write_text(json.dumps(change.result))
+    return 0
+
+
 def main() -> int:
     import anthropic
 
+    started = time.monotonic()
     work = Path(os.environ["WORK"])
     mode = os.environ["MODE"]
     test_command = os.environ.get("TEST_COMMAND", "").strip()
@@ -244,17 +305,16 @@ def main() -> int:
     repo = Repo(Path.cwd())
     change = Change(repo, Sandbox(os.environ["SANDBOX_USER"], repo.root), test_command)
     conflicts = [f for f in load(work, "conflicts.txt").splitlines() if f.strip()]
+    keep = untracked(repo)
+    # Commands stop by this time, so the final test run in settle still fits in the job.
+    change.sandbox.deadline = started + BUDGET - (TEST_TIMEOUT if test_command else 0)
 
     failure = ""
     if mode == "resolve" and not conflicts:
         # The merge went through on its own; only the test command can still stop it.
-        out = change.sandbox.run(["bash", "-c", test_command], timeout=1800) if test_command else "exit code 0\n"
-        if passed(out):
-            checked = ", and the test command passed" if test_command else ""
-            change.result = {"commit_message": merge_message, "summary": f"Merged without conflicts{checked}."}
-            (work / "result.json").write_text(json.dumps(change.result))
-            return 0
-        failure = f"<test_command_failure>\n{out}\n</test_command_failure>\n\n"
+        failure = clean_merge(change, merge_message)
+        if change.result:
+            return finish_run(change, work, keep)
 
     docs = ""
     for name in ("AGENTS.md", "CONTRIBUTING.md"):
@@ -279,7 +339,7 @@ def main() -> int:
             system=SYSTEM,
             user=user,
             tools=change.tools(),
-            limits=Limits(max_seconds=50 * 60),
+            limits=Limits(max_seconds=max(min(50 * 60, int(change.sandbox.deadline - time.monotonic())), 60)),
             done=lambda: bool(change.result),
             effort=effort,
         )
@@ -296,9 +356,9 @@ def main() -> int:
         if conflicts:
             change.result["summary"] += " Conflicted files: " + ", ".join(f"`{f}`" for f in conflicts)
     else:
+        change.sandbox.deadline = None
         settle(change, mode, conflicts, merge_message)
-    (work / "result.json").write_text(json.dumps(change.result))
-    return 0
+    return finish_run(change, work, keep)
 
 
 if __name__ == "__main__":

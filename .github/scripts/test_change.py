@@ -1,9 +1,12 @@
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from agent_loop import Repo
-from change import Change, conflict_markers, settle, unresolved
+from change import Change, Sandbox, clean_merge, conflict_markers, remove_new_files, settle, unresolved
+from fakes import git_repo
 
 CONFLICT = """package a
 
@@ -113,6 +116,60 @@ class ChangeTest(unittest.TestCase):
         self.assertEqual(c.replace_in_file({"path": "CHANGELOG.md", "old": "- two", "new": "- 2"}), "updated CHANGELOG.md")
         self.assertEqual(c.finish({"commit_message": "m", "summary": "s"}), "recorded; stop now")
         self.assertEqual(c.result, {"commit_message": "m", "summary": "s"})
+
+
+    def test_no_time_left_runs_nothing(self):
+        sandbox = Sandbox("nobody", self.root)
+        sandbox.deadline = time.monotonic()
+        self.assertTrue(sandbox.run(["true"]).startswith("error: no time is left"))
+
+
+class MergeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        git_repo(self.root, {"a.go": "package a\n"})
+        self.repo = Repo(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def merging(self):
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True).stdout
+        (self.root / ".git" / "MERGE_HEAD").write_text(head)
+
+    def test_clean_merge_with_passing_tests(self):
+        self.merging()
+        c = Change(self.repo, FakeSandbox(), "make test")
+        self.assertEqual(clean_merge(c, "chore: merge main into b"), "")
+        self.assertEqual(c.result["commit_message"], "chore: merge main into b")
+        self.assertIn("test command passed", c.result["summary"])
+        self.assertEqual(c.sandbox.calls, [["bash", "-c", "make test"]])
+
+    def test_clean_merge_with_failing_tests_goes_to_the_loop(self):
+        self.merging()
+        c = Change(self.repo, FakeSandbox("exit code 2\nFAIL TestX"), "make test")
+        failure = clean_merge(c, "chore: merge main into b")
+        self.assertIn("FAIL TestX", failure)
+        self.assertEqual(c.result, {})
+
+    def test_nothing_merged(self):
+        c = Change(self.repo, FakeSandbox(), "make test")
+        self.assertEqual(clean_merge(c, "chore: merge main into b"), "")
+        self.assertEqual(c.result["commit_message"], "")
+        self.assertEqual(c.sandbox.calls, [])
+
+    def test_files_the_commands_left_are_removed(self):
+        (self.root / "old.txt").write_text("x")
+        keep = {"old.txt"}
+        c = Change(self.repo, FakeSandbox(), "")
+        c.write_file({"path": "b_test.go", "content": "package a\n"})
+        (self.root / "cover.out").write_text("mode: atomic\n")
+        (self.root / "bin").mkdir()
+        (self.root / "bin" / "app").write_text("ELF")
+        self.assertEqual(remove_new_files(self.repo, keep | c.written), ["bin/app", "cover.out"])
+        self.assertTrue((self.root / "old.txt").exists())
+        self.assertTrue((self.root / "b_test.go").exists())
 
 
 if __name__ == "__main__":

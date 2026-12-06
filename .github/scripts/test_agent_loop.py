@@ -156,6 +156,12 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(result.final_text(), "whole")
         self.assertEqual(client.requests[1]["messages"][-1]["role"], "assistant")
 
+    def test_pause_turn_stops_at_a_cap(self):
+        client = FakeClient([message([text("part")], "pause_turn"), message([text("more")], "pause_turn")])
+        result = run(client, [], limits=Limits(max_turns=2))
+        self.assertEqual(result.stop, "limit")
+        self.assertEqual(len(client.requests), 2)
+
 
 class RepoToolsTest(unittest.TestCase):
     def setUp(self):
